@@ -44,6 +44,8 @@ REPORT_TARGET = os.environ.get("REPORT_TARGET", "dest_channel").strip().lower()
 
 HISTORY_SCAN_LIMIT = int(os.environ.get("HISTORY_SCAN_LIMIT", "1000"))
 MAX_HISTORY_WINDOW = int(os.environ.get("MAX_HISTORY_WINDOW", "1000"))
+MIN_START_COUNTDOWN = int(os.environ.get("MIN_START_COUNTDOWN", "2"))
+MAX_ANCHOR_STREAK_TO_START = int(os.environ.get("MAX_ANCHOR_STREAK_TO_START", "1"))
 
 # Source = signal monitor output channel; Destination = alert reporting channel
 CHANNEL_MAP = {
@@ -94,9 +96,11 @@ SOURCE_CHANNELS = get_active_source_channels()
 channel_history: dict[int, deque[str]] = defaultdict(
     lambda: deque(maxlen=MAX_HISTORY_WINDOW)
 )
-# Number of consecutive DIRECT / M1 results since the last M2 / LOSS
-channel_dm1_count: dict[int, int] = defaultdict(int)
-# Active countdown trackers: list of dicts {"anchor": str, "gap": int, "remaining": int, "trigger": float | None}
+# Consecutive DIRECT / M1 count since the last M2 / LOSS
+gap_since_anchor: dict[int, int] = defaultdict(int)
+# Consecutive M2 / LOSS count in a row
+channel_m2_loss_streak: dict[int, int] = defaultdict(int)
+# Active countdown trackers: list of dicts {"anchor": str, "prior_dm1": int, "gap": int, "remaining": int, "trigger": float | None}
 active_trackers: dict[int, list[dict]] = defaultdict(list)
 # Per-channel stats: {"wins": int, "losses": int}
 channel_stats: dict[int, dict[str, int]] = defaultdict(
@@ -156,14 +160,14 @@ def process_gap_signal(
     chat_id: int, outcome: str, trigger_mult: float | None = None
 ) -> tuple[list[dict], list[dict]]:
     """
-    1. Decrements any active countdown trackers by 1 game.
+    1. Advances active countdown trackers by 1 game.
        When a tracker hits 0:
        - DIRECT or M1 => WIN
        - M2 or LOSS   => LOSS
-    2. Updates consecutive DIRECT/M1 count.
-    3. If outcome is M2 or LOSS and dm1_count > 0, starts a new countdown
-       for that exact number of games.
-    Returns: (started_trackers, completed_evaluations)
+    2. On DIRECT / M1: increments gap_since_anchor, resets channel_m2_loss_streak.
+    3. On M2 / LOSS: increments channel_m2_loss_streak; if streak <= MAX_ANCHOR_STREAK_TO_START
+       and prior_dm1 > 0, sets countdown gap = prior_dm1 + 1 and starts if gap >= MIN_START_COUNTDOWN.
+       Resets gap_since_anchor = 0.
     """
     channel_history[chat_id].append(outcome)
     started: list[dict] = []
@@ -188,6 +192,7 @@ def process_gap_signal(
             completed.append(
                 {
                     "anchor": tr["anchor"],
+                    "prior_dm1": tr["prior_dm1"],
                     "gap": tr["gap"],
                     "anchor_trigger": tr["trigger"],
                     "evaluated_outcome": outcome,
@@ -202,21 +207,30 @@ def process_gap_signal(
             remaining_trackers.append(tr)
     active_trackers[chat_id] = remaining_trackers
 
-    # 2. Update consecutive DIRECT / M1 counter and spawn new tracker on M2 / LOSS
+    # 2. Update counters; on non-streak M2 / LOSS after wins, countdown = prior_dm1 + 1
     if outcome in ("DIRECT", "M1"):
-        channel_dm1_count[chat_id] += 1
+        gap_since_anchor[chat_id] += 1
+        channel_m2_loss_streak[chat_id] = 0
     else:
-        gap = channel_dm1_count[chat_id]
-        channel_dm1_count[chat_id] = 0
-        if gap > 0:
-            new_tr = {
-                "anchor": outcome,
-                "gap": gap,
-                "remaining": gap,
-                "trigger": trigger_mult,
-            }
-            active_trackers[chat_id].append(new_tr)
-            started.append(dict(new_tr))
+        channel_m2_loss_streak[chat_id] += 1
+        prior_dm1 = gap_since_anchor[chat_id]
+        gap_since_anchor[chat_id] = 0
+
+        if (
+            channel_m2_loss_streak[chat_id] <= MAX_ANCHOR_STREAK_TO_START
+            and prior_dm1 > 0
+        ):
+            gap = prior_dm1 + 1
+            if gap >= MIN_START_COUNTDOWN:
+                new_tr = {
+                    "anchor": outcome,
+                    "prior_dm1": prior_dm1,
+                    "gap": gap,
+                    "remaining": gap,
+                    "trigger": trigger_mult,
+                }
+                active_trackers[chat_id].append(new_tr)
+                started.append(dict(new_tr))
 
     return started, completed
 
@@ -329,7 +343,7 @@ async def handle_message(event):
 
         tasks = []
 
-        # 1. Pre-countdown signal messages
+        # 1. Pre-countdown signal messages (announcement only, no W/L stats)
         for tr in started_list:
             trig_line = (
                 f"💰 Trigger: {tr['trigger']:.2f}x\n"
@@ -339,12 +353,13 @@ async def handle_message(event):
             signal_text = (
                 f"📡 SIGNAL CONFIRMED — COUNTDOWN IS {tr['gap']}\n"
                 f"📌 Channel: {chat_title} ({profile_label})\n"
-                f"⚓ Anchor: {tr['anchor']} (after {tr['gap']} DIRECT/M1)\n"
+                f"⚓ Anchor: {tr['anchor']} (dm1={tr['prior_dm1']} + 1 = {tr['gap']})\n"
                 f"{trig_line}"
                 f"🔗 Source Link: {msg_link}"
             )
             print(
-                f"[{profile_label}] signal confirmed: countdown={tr['gap']} (anchor={tr['anchor']})",
+                f"[{profile_label}] signal confirmed: countdown={tr['gap']} "
+                f"(anchor={tr['anchor']}, dm1={tr['prior_dm1']})",
                 flush=True,
             )
             if REPORT_TARGET in ("dest_channel", "both") and dest_chat_id:
@@ -352,7 +367,7 @@ async def handle_message(event):
             if REPORT_TARGET in ("alert_chat", "both"):
                 tasks.append(send_as_bot(ALERT_CHAT_ID, signal_text, label="countdown signal"))
 
-        # 2. Final stats messages when a countdown completes
+        # 2. Final WIN / LOSS result messages when a countdown completes (stats live here)
         for res in completed_list:
             emoji = "✅" if res["status"] == "WIN" else "❌"
             trig_line = (
@@ -361,9 +376,9 @@ async def handle_message(event):
                 else ""
             )
             alert_text = (
-                f"{emoji} GAP COUNTDOWN RESULT: {res['status']}\n"
+                f"{emoji} RESULT: {res['status']}\n"
                 f"📌 Channel: {chat_title} ({profile_label})\n"
-                f"⚓ Anchor: {res['anchor']} after {res['gap']} DIRECT/M1\n"
+                f"⚓ Anchor: {res['anchor']} (dm1={res['prior_dm1']} + 1 = {res['gap']})\n"
                 f"{trig_line}"
                 f"🎯 Game #{res['gap']} After Anchor: {res['evaluated_outcome']}\n"
                 f"📊 Stats: {res['wins']}W - {res['losses']}L ({res['win_rate']:.1f}% | n={res['total']})\n"
@@ -398,7 +413,7 @@ async def main():
     await preload_channel_histories()
     print(
         f"Userbot ready (sources={len(SOURCE_CHANNELS)}, target={REPORT_TARGET}, "
-        f"alert_chat={ALERT_CHAT_ID})...",
+        f"min_cd={MIN_START_COUNTDOWN}, max_anchor_streak={MAX_ANCHOR_STREAK_TO_START})...",
         flush=True,
     )
     await client.run_until_disconnected()
