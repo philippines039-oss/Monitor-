@@ -1,5 +1,6 @@
 import asyncio
 from collections import Counter, defaultdict, deque
+import math
 import os
 import re
 from threading import Thread
@@ -44,10 +45,11 @@ REPORT_TARGET = os.environ.get("REPORT_TARGET", "dest_channel").strip().lower()
 
 HISTORY_SCAN_LIMIT = int(os.environ.get("HISTORY_SCAN_LIMIT", "1000"))
 MAX_HISTORY_WINDOW = int(os.environ.get("MAX_HISTORY_WINDOW", "1000"))
-MIN_TRANSITION_SAMPLES = int(os.environ.get("MIN_TRANSITION_SAMPLES", "5"))
-PREDICT_ON_EVERY_RESULT = (
-    os.environ.get("PREDICT_ON_EVERY_RESULT", "true").strip().lower() == "true"
-)
+MIN_STUDY_SAMPLES = int(os.environ.get("MIN_STUDY_SAMPLES", "30"))
+# Conservative lower bound (0.0 - 1.0) on empirical WIN rate to suppress small-sample flukes
+MIN_WILSON_LOWER_BOUND = float(os.environ.get("MIN_WILSON_LOWER_BOUND", "0.70"))
+
+WIN_OUTCOMES = {"DIRECT", "M1", "M2"}
 
 # Source = signal monitor output channel; Destination = alert reporting channel
 CHANNEL_MAP = {
@@ -94,7 +96,7 @@ def get_active_source_channels() -> list[int]:
 
 SOURCE_CHANNELS = get_active_source_channels()
 
-# Each entry is (outcome, trigger_band), e.g. ("DIRECT", "LT2")
+# Each entry is (outcome, trigger_band)
 channel_history: dict[int, deque[tuple[str, str]]] = defaultdict(
     lambda: deque(maxlen=MAX_HISTORY_WINDOW)
 )
@@ -108,7 +110,6 @@ http_client = httpx.AsyncClient(timeout=10.0)
 
 
 def extract_confirmed_trigger(text: str) -> float | None:
-    """Extracts the trigger multiplier from a confirmed signal message."""
     if not text or "SIGNAL CONFIRMED" not in text:
         return None
     match = re.search(
@@ -125,13 +126,6 @@ def extract_confirmed_trigger(text: str) -> float | None:
 
 
 def parse_outcome(text: str) -> str | None:
-    """
-    Extracts final result messages:
-    - 'DIRECT'
-    - 'M1' (Martingale 1)
-    - 'M2' (Martingale 2)
-    - 'LOSS'
-    """
     if not text:
         return None
 
@@ -178,96 +172,119 @@ def bucket_trigger_multiplier(mult: float | None) -> str:
     return "GE3"
 
 
-def _format_prediction(
-    counts: Counter[str], model_label: str, context_label: str
-) -> dict | None:
-    total = sum(counts.values())
-    if total < MIN_TRANSITION_SAMPLES:
+def wilson_lower_bound(wins: int, total: int, z: float = 1.96) -> float:
+    """95% Wilson lower confidence bound for a binomial win proportion."""
+    if total <= 0:
+        return 0.0
+    p = wins / total
+    denom = 1.0 + (z * z) / total
+    center = p + (z * z) / (2.0 * total)
+    margin = z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * total)) / total)
+    return max(0.0, (center - margin) / denom)
+
+
+def _counts_for_context(
+    history: list[tuple[str, str]],
+) -> tuple[str, Counter[str]] | None:
+    if len(history) < 2:
         return None
-    predicted, count = counts.most_common(1)[0]
-    confidence = (count / total) * 100.0
+    last_out, last_band = history[-1]
+
+    # Order-2 + trigger band
+    if len(history) >= 3:
+        prev_out, prev_band = history[-2]
+        key_o2 = (prev_out, prev_band, last_out, last_band)
+        counts: Counter[str] = Counter()
+        for i in range(len(history) - 2):
+            if (
+                history[i][0],
+                history[i][1],
+                history[i + 1][0],
+                history[i + 1][1],
+            ) == key_o2:
+                counts[history[i + 2][0]] += 1
+        if sum(counts.values()) >= MIN_STUDY_SAMPLES:
+            return (
+                f"Markov-2+Trig [{prev_out}[{prev_band}] -> {last_out}[{last_band}]]",
+                counts,
+            )
+
+    # Order-1 + trigger band
+    key_o1 = (last_out, last_band)
+    counts = Counter()
+    for i in range(len(history) - 1):
+        if (history[i][0], history[i][1]) == key_o1:
+            counts[history[i + 1][0]] += 1
+    if sum(counts.values()) >= MIN_STUDY_SAMPLES:
+        return f"Markov-1+Trig [{last_out}[{last_band}]]", counts
+
+    return None
+
+
+def evaluate_study_setup(chat_id: int) -> dict | None:
+    history = list(channel_history[chat_id])
+    found = _counts_for_context(history)
+    if not found:
+        return None
+
+    model_ctx, counts = found
+    total = sum(counts.values())
+    wins = sum(counts[k] for k in WIN_OUTCOMES)
+    raw_win_rate = wins / total
+    lower_bound = wilson_lower_bound(wins, total)
+
+    if lower_bound < MIN_WILSON_LOWER_BOUND:
+        return None
+
+    top_4way, top_4way_count = counts.most_common(1)[0]
     dist_str = ", ".join(f"{k}:{v}" for k, v in counts.most_common())
     return {
-        "predicted": predicted,
-        "confidence": confidence,
+        "context": model_ctx,
         "samples": total,
-        "model": model_label,
-        "context": context_label,
+        "raw_win_pct": raw_win_rate * 100.0,
+        "wilson_low_pct": lower_bound * 100.0,
+        "top_4way": top_4way,
+        "top_4way_pct": (top_4way_count / total) * 100.0,
         "distribution": dist_str,
     }
 
 
-def predict_next_outcome(chat_id: int) -> dict | None:
+def run_walkforward_backtest(outcomes_with_bands: list[tuple[str, str]]) -> dict:
     """
-    Predicts the next outcome from {'DIRECT', 'M1', 'M2', 'LOSS'} using rolling
-    (outcome, trigger_band) history with multi-level Markov backoff.
+    Evaluates historical transitions strictly using prior observations (no leakage).
     """
-    hist = list(channel_history[chat_id])
-    if len(hist) < 2:
-        return None
+    seen: list[tuple[str, str]] = []
+    scored = 0
+    four_way_hits = 0
+    win_preds = 0
+    win_hits = 0
 
-    last_out, last_band = hist[-1]
+    for item in outcomes_with_bands:
+        if len(seen) >= 2:
+            last_out, last_band = seen[-1]
+            counts: Counter[str] = Counter()
+            for i in range(len(seen) - 1):
+                if (seen[i][0], seen[i][1]) == (last_out, last_band):
+                    counts[seen[i + 1][0]] += 1
+            total = sum(counts.values())
+            if total >= MIN_STUDY_SAMPLES:
+                scored += 1
+                pred_4way = counts.most_common(1)[0][0]
+                if pred_4way == item[0]:
+                    four_way_hits += 1
+                wins = sum(counts[k] for k in WIN_OUTCOMES)
+                if wilson_lower_bound(wins, total) >= MIN_WILSON_LOWER_BOUND:
+                    win_preds += 1
+                    if item[0] in WIN_OUTCOMES:
+                        win_hits += 1
+        seen.append(item)
 
-    # 1) Order-2 with trigger bands
-    if len(hist) >= 3:
-        prev_out, prev_band = hist[-2]
-        key_o2 = (prev_out, prev_band, last_out, last_band)
-        counts: Counter[str] = Counter()
-        for i in range(len(hist) - 2):
-            if (
-                hist[i][0],
-                hist[i][1],
-                hist[i + 1][0],
-                hist[i + 1][1],
-            ) == key_o2:
-                counts[hist[i + 2][0]] += 1
-        res = _format_prediction(
-            counts,
-            model_label="Markov-2+Trig",
-            context_label=f"{prev_out}[{prev_band}] -> {last_out}[{last_band}]",
-        )
-        if res:
-            return res
-
-    # 2) Order-1 with trigger band
-    key_o1 = (last_out, last_band)
-    counts = Counter()
-    for i in range(len(hist) - 1):
-        if (hist[i][0], hist[i][1]) == key_o1:
-            counts[hist[i + 1][0]] += 1
-    res = _format_prediction(
-        counts,
-        model_label="Markov-1+Trig",
-        context_label=f"{last_out}[{last_band}]",
-    )
-    if res:
-        return res
-
-    # 3) Order-2 outcome-only fallback
-    if len(hist) >= 3:
-        prev_out = hist[-2][0]
-        counts = Counter()
-        for i in range(len(hist) - 2):
-            if (hist[i][0], hist[i + 1][0]) == (prev_out, last_out):
-                counts[hist[i + 2][0]] += 1
-        res = _format_prediction(
-            counts,
-            model_label="Markov-2",
-            context_label=f"{prev_out} -> {last_out}",
-        )
-        if res:
-            return res
-
-    # 4) Order-1 outcome-only fallback
-    counts = Counter()
-    for i in range(len(hist) - 1):
-        if hist[i][0] == last_out:
-            counts[hist[i + 1][0]] += 1
-    return _format_prediction(
-        counts,
-        model_label="Markov-1",
-        context_label=last_out,
-    )
+    return {
+        "scored": scored,
+        "four_way_acc": (four_way_hits / scored * 100.0) if scored else 0.0,
+        "win_preds": win_preds,
+        "win_prec": (win_hits / win_preds * 100.0) if win_preds else 0.0,
+    }
 
 
 def build_message_link(chat_id: int, username: str | None, message_id: int) -> str:
@@ -277,7 +294,7 @@ def build_message_link(chat_id: int, username: str | None, message_id: int) -> s
     return f"https://t.me/c/{clean_id}/{message_id}"
 
 
-async def send_as_bot(target_chat_id: int, text: str, label: str = "prediction"):
+async def send_as_bot(target_chat_id: int, text: str, label: str = "study note"):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": target_chat_id,
@@ -315,7 +332,7 @@ async def preload_channel_histories():
             messages.reverse()
 
             trig: float | None = None
-            loaded = 0
+            loaded: list[tuple[str, str]] = []
             for raw in messages:
                 found_trig = extract_confirmed_trigger(raw)
                 if found_trig is not None:
@@ -325,15 +342,19 @@ async def preload_channel_histories():
                 if outcome:
                     mult = trig if trig is not None else extract_fallback_multiplier(raw)
                     band = bucket_trigger_multiplier(mult)
-                    channel_history[chat_id].append((outcome, band))
+                    entry = (outcome, band)
+                    channel_history[chat_id].append(entry)
+                    loaded.append(entry)
                     trig = None
-                    loaded += 1
 
             if trig is not None:
                 pending_trigger[chat_id] = trig
 
+            bt = run_walkforward_backtest(loaded)
             print(
-                f"Preloaded {loaded} results for [{profile_label} | {title} | {chat_id}]",
+                f"Preloaded {len(loaded)} results for [{profile_label} | {title}] "
+                f"| backtest n={bt['scored']} 4way={bt['four_way_acc']:.1f}% "
+                f"gated_win_prec={bt['win_prec']:.1f}% (gated_n={bt['win_preds']})",
                 flush=True,
             )
         except Exception as e:
@@ -352,13 +373,11 @@ async def handle_message(event):
         message_text = (event.raw_text or "").strip()
         chat_id = event.chat_id
 
-        # 1. Capture confirmed signal trigger (do not ignore signal messages)
         trig = extract_confirmed_trigger(message_text)
         if trig is not None:
             pending_trigger[chat_id] = trig
             return
 
-        # 2. Parse final result messages (DIRECT, M1, M2, LOSS)
         outcome = parse_outcome(message_text)
         if outcome is None:
             return
@@ -370,11 +389,8 @@ async def handle_message(event):
 
         channel_history[chat_id].append((outcome, band))
 
-        if not PREDICT_ON_EVERY_RESULT and outcome not in ("LOSS", "M2"):
-            return
-
-        pred = predict_next_outcome(chat_id)
-        if pred is None:
+        setup = evaluate_study_setup(chat_id)
+        if setup is None:
             return
 
         dest_chat_id = CHANNEL_MAP.get(chat_id)
@@ -385,24 +401,21 @@ async def handle_message(event):
         mult_str = f"{mult:.2f}x" if mult is not None else "N/A"
 
         alert_text = (
-            f"🔮 4-WAY FORECAST ({pred['model']})\n"
+            f"📚 HIGH-SAMPLE STUDY NOTE (NOT A 100% GUARANTEE)\n"
             f"📌 Channel: {chat_title} ({profile_label})\n"
             f"📥 Last: {outcome} | Trigger: {mult_str} [{band}]\n"
-            f"🎯 Next Likely: {pred['predicted']} ({pred['confidence']:.1f}%)\n"
-            f"📊 Context [{pred['context']}]: {pred['distribution']} (n={pred['samples']})\n"
+            f"🔎 Context: {setup['context']}\n"
+            f"📈 WIN Rate: {setup['raw_win_pct']:.1f}% (95% Wilson low: {setup['wilson_low_pct']:.1f}%)\n"
+            f"🎯 Top 4-Way: {setup['top_4way']} ({setup['top_4way_pct']:.1f}%)\n"
+            f"📊 Dist: {setup['distribution']} (n={setup['samples']})\n"
             f"🔗 Source Link: {msg_link}"
-        )
-
-        print(
-            f"[{profile_label}] last={outcome} -> next={pred['predicted']} ({pred['confidence']:.1f}%)",
-            flush=True,
         )
 
         tasks = []
         if REPORT_TARGET in ("dest_channel", "both") and dest_chat_id:
-            tasks.append(send_as_bot(dest_chat_id, alert_text, label="prediction"))
+            tasks.append(send_as_bot(dest_chat_id, alert_text, label="study note"))
         if REPORT_TARGET in ("alert_chat", "both"):
-            tasks.append(send_as_bot(ALERT_CHAT_ID, alert_text, label="prediction"))
+            tasks.append(send_as_bot(ALERT_CHAT_ID, alert_text, label="study note"))
 
         if tasks:
             await asyncio.gather(*tasks)
@@ -422,8 +435,8 @@ async def main():
     await client.get_dialogs(limit=100)
     await preload_channel_histories()
     print(
-        f"Userbot ready (sources={len(SOURCE_CHANNELS)}, target={REPORT_TARGET}, "
-        f"min_samples={MIN_TRANSITION_SAMPLES}, every_result={PREDICT_ON_EVERY_RESULT})...",
+        f"Userbot ready (sources={len(SOURCE_CHANNELS)}, min_samples={MIN_STUDY_SAMPLES}, "
+        f"min_wilson_low={MIN_WILSON_LOWER_BOUND:.2f})...",
         flush=True,
     )
     await client.run_until_disconnected()
