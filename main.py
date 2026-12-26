@@ -1,5 +1,5 @@
 import asyncio
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 import os
 import re
 from threading import Thread
@@ -44,6 +44,13 @@ REPORT_TARGET = os.environ.get("REPORT_TARGET", "dest_channel").strip().lower()
 
 HISTORY_SCAN_LIMIT = int(os.environ.get("HISTORY_SCAN_LIMIT", "1000"))
 MAX_HISTORY_WINDOW = int(os.environ.get("MAX_HISTORY_WINDOW", "1000"))
+MIN_TRANSITION_SAMPLES = int(os.environ.get("MIN_TRANSITION_SAMPLES", "5"))
+# Minimum empirical probability (%) for M2 to trigger a 2-Martingale signal
+MIN_M2_CONFIDENCE = float(os.environ.get("MIN_M2_CONFIDENCE", "25.0"))
+# If true, only fires when M2 is the #1 most frequent next outcome; if false, fires whenever m2_prob >= MIN_M2_CONFIDENCE
+REQUIRE_M2_TOP_PICK = (
+    os.environ.get("REQUIRE_M2_TOP_PICK", "true").strip().lower() == "true"
+)
 
 # Source = signal monitor output channel; Destination = alert reporting channel
 CHANNEL_MAP = {
@@ -90,10 +97,11 @@ def get_active_source_channels() -> list[int]:
 
 SOURCE_CHANNELS = get_active_source_channels()
 
-channel_history: dict[int, deque[str]] = defaultdict(
+# Each entry is (outcome, trigger_band), e.g. ("M1", "LT2")
+channel_history: dict[int, deque[tuple[str, str]]] = defaultdict(
     lambda: deque(maxlen=MAX_HISTORY_WINDOW)
 )
-channel_loss_count: dict[int, int] = defaultdict(int)
+pending_trigger: dict[int, float] = {}
 
 chat_title_cache: dict[int, str] = {}
 chat_username_cache: dict[int, str | None] = {}
@@ -102,13 +110,30 @@ client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 http_client = httpx.AsyncClient(timeout=10.0)
 
 
+def extract_confirmed_trigger(text: str) -> float | None:
+    """Extracts the trigger multiplier from a confirmed signal message."""
+    if not text or "SIGNAL CONFIRMED" not in text:
+        return None
+    match = re.search(
+        r"Triggered\s+after:\s*([0-9]+(?:\.[0-9]+)?)\s*x",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
 def parse_outcome(text: str) -> str | None:
     """
-    Extracts ONLY final result messages:
-    - 'DIRECT' for direct wins
-    - 'M1' or 'M2' for Martingale 1 / Martingale 2 wins
-    - 'LOSS' for loss results
-    Ignores every other message.
+    Extracts final result messages:
+    - 'DIRECT'
+    - 'M1' (Martingale 1)
+    - 'M2' (Martingale 2)
+    - 'LOSS'
     """
     if not text:
         return None
@@ -134,6 +159,129 @@ def parse_outcome(text: str) -> str | None:
     return None
 
 
+def extract_fallback_multiplier(text: str) -> float | None:
+    if not text:
+        return None
+    match = re.search(r"Result:\s*([0-9]+(?:\.[0-9]+)?)\s*x", text, flags=re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
+def bucket_trigger_multiplier(mult: float | None) -> str:
+    if mult is None:
+        return "UNK"
+    if mult < 2.0:
+        return "LT2"
+    if mult < 3.0:
+        return "T2_3"
+    return "GE3"
+
+
+def _evaluate_counts(
+    counts: Counter[str], model_label: str, context_label: str
+) -> dict | None:
+    total = sum(counts.values())
+    if total < MIN_TRANSITION_SAMPLES:
+        return None
+
+    top_outcome, top_count = counts.most_common(1)[0]
+    m2_count = counts.get("M2", 0)
+    m2_prob = (m2_count / total) * 100.0
+
+    if REQUIRE_M2_TOP_PICK and top_outcome != "M2":
+        return None
+    if m2_prob < MIN_M2_CONFIDENCE:
+        return None
+
+    dist_str = ", ".join(f"{k}:{v}" for k, v in counts.most_common())
+    return {
+        "pick": "M2 (2-MARTINGALE)",
+        "m2_prob": m2_prob,
+        "top_prob": (top_count / total) * 100.0,
+        "samples": total,
+        "model": model_label,
+        "context": context_label,
+        "distribution": dist_str,
+    }
+
+
+def predict_m2_from_history(chat_id: int) -> dict | None:
+    """
+    Uses rolling (outcome, trigger_band) history with multi-level Markov backoff
+    to pick M2 (2-Martingale) when historical transitions support it.
+    """
+    hist = list(channel_history[chat_id])
+    if len(hist) < 2:
+        return None
+
+    last_out, last_band = hist[-1]
+
+    # 1) Order-2 with trigger bands
+    if len(hist) >= 3:
+        prev_out, prev_band = hist[-2]
+        key_o2 = (prev_out, prev_band, last_out, last_band)
+        counts: Counter[str] = Counter()
+        for i in range(len(hist) - 2):
+            if (
+                hist[i][0],
+                hist[i][1],
+                hist[i + 1][0],
+                hist[i + 1][1],
+            ) == key_o2:
+                counts[hist[i + 2][0]] += 1
+        res = _evaluate_counts(
+            counts,
+            model_label="Markov-2+Trig",
+            context_label=f"{prev_out}[{prev_band}] -> {last_out}[{last_band}]",
+        )
+        if res:
+            return res
+
+    # 2) Order-1 with trigger band
+    key_o1 = (last_out, last_band)
+    counts = Counter()
+    for i in range(len(hist) - 1):
+        if (hist[i][0], hist[i][1]) == key_o1:
+            counts[hist[i + 1][0]] += 1
+    res = _evaluate_counts(
+        counts,
+        model_label="Markov-1+Trig",
+        context_label=f"{last_out}[{last_band}]",
+    )
+    if res:
+        return res
+
+    # 3) Order-2 outcome-only fallback
+    if len(hist) >= 3:
+        prev_out = hist[-2][0]
+        counts = Counter()
+        for i in range(len(hist) - 2):
+            if (hist[i][0], hist[i + 1][0]) == (prev_out, last_out):
+                counts[hist[i + 2][0]] += 1
+        res = _evaluate_counts(
+            counts,
+            model_label="Markov-2",
+            context_label=f"{prev_out} -> {last_out}",
+        )
+        if res:
+            return res
+
+    # 4) Order-1 outcome-only fallback
+    counts = Counter()
+    for i in range(len(hist) - 1):
+        if hist[i][0] == last_out:
+            counts[hist[i + 1][0]] += 1
+    return _evaluate_counts(
+        counts,
+        model_label="Markov-1",
+        context_label=last_out,
+    )
+
+
 def build_message_link(chat_id: int, username: str | None, message_id: int) -> str:
     if username:
         return f"https://t.me/{username}/{message_id}"
@@ -141,7 +289,7 @@ def build_message_link(chat_id: int, username: str | None, message_id: int) -> s
     return f"https://t.me/c/{clean_id}/{message_id}"
 
 
-async def send_as_bot(target_chat_id: int, text: str, label: str = "loss alert"):
+async def send_as_bot(target_chat_id: int, text: str, label: str = "m2 signal"):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": target_chat_id,
@@ -168,24 +316,36 @@ async def preload_channel_histories():
     )
     for chat_id in SOURCE_CHANNELS:
         profile_label = PROFILE_LABELS.get(chat_id, str(chat_id))
-        loaded = 0
-        losses = 0
+        messages: list[str] = []
         try:
             entity = await client.get_entity(chat_id)
             title = getattr(entity, "title", None) or profile_label
             chat_title_cache[chat_id] = title
             chat_username_cache[chat_id] = getattr(entity, "username", None)
             async for msg in client.iter_messages(entity, limit=HISTORY_SCAN_LIMIT):
-                outcome = parse_outcome(msg.raw_text or "")
+                messages.append(msg.raw_text or "")
+            messages.reverse()
+
+            trig: float | None = None
+            loaded = 0
+            for raw in messages:
+                found_trig = extract_confirmed_trigger(raw)
+                if found_trig is not None:
+                    trig = found_trig
+                    continue
+                outcome = parse_outcome(raw)
                 if outcome:
+                    mult = trig if trig is not None else extract_fallback_multiplier(raw)
+                    band = bucket_trigger_multiplier(mult)
+                    channel_history[chat_id].append((outcome, band))
+                    trig = None
                     loaded += 1
-                    channel_history[chat_id].append(outcome)
-                    if outcome == "LOSS":
-                        losses += 1
-            channel_loss_count[chat_id] = losses
+
+            if trig is not None:
+                pending_trigger[chat_id] = trig
+
             print(
-                f"Preloaded {loaded} results ({losses} losses) for "
-                f"[{profile_label} | {title} | {chat_id}]",
+                f"Preloaded {loaded} results for [{profile_label} | {title} | {chat_id}]",
                 flush=True,
             )
         except Exception as e:
@@ -202,35 +362,57 @@ async def preload_channel_histories():
 async def handle_message(event):
     try:
         message_text = (event.raw_text or "").strip()
-        outcome = parse_outcome(message_text)
+        chat_id = event.chat_id
 
-        # Only alert on LOSS; ignore wins and non-result messages
-        if outcome != "LOSS":
+        # 1. Capture confirmed signal trigger (do not ignore signal messages)
+        trig = extract_confirmed_trigger(message_text)
+        if trig is not None:
+            pending_trigger[chat_id] = trig
             return
 
-        chat_id = event.chat_id
-        channel_history[chat_id].append(outcome)
-        channel_loss_count[chat_id] += 1
+        # 2. Parse final result messages (DIRECT, M1, M2, LOSS)
+        outcome = parse_outcome(message_text)
+        if outcome is None:
+            return
+
+        mult = pending_trigger.pop(chat_id, None)
+        if mult is None:
+            mult = extract_fallback_multiplier(message_text)
+        band = bucket_trigger_multiplier(mult)
+
+        channel_history[chat_id].append((outcome, band))
+
+        # 3. Predict strictly for 2-Martingale (M2) using history
+        pred = predict_m2_from_history(chat_id)
+        if pred is None:
+            return
 
         dest_chat_id = CHANNEL_MAP.get(chat_id)
         profile_label = PROFILE_LABELS.get(chat_id, str(chat_id))
         chat_title = chat_title_cache.get(chat_id) or profile_label
         username = chat_username_cache.get(chat_id)
         msg_link = build_message_link(chat_id, username, event.id)
+        mult_str = f"{mult:.2f}x" if mult is not None else "N/A"
 
         alert_text = (
-            f"🚨 LOSS DETECTED\n"
+            f"🎯 {pred['pick']} SIGNAL ({pred['model']})\n"
             f"📌 Channel: {chat_title} ({profile_label})\n"
+            f"📥 Last: {outcome} | Trigger: {mult_str} [{band}]\n"
+            f"📊 M2 Share: {pred['m2_prob']:.1f}% | Context [{pred['context']}]: "
+            f"{pred['distribution']} (n={pred['samples']})\n"
             f"🔗 Source Link: {msg_link}"
         )
 
-        print(f"[{profile_label} | {chat_title}] LOSS detected", flush=True)
+        print(
+            f"[{profile_label}] M2 signal ({pred['m2_prob']:.1f}%, n={pred['samples']})",
+            flush=True,
+        )
 
         tasks = []
         if REPORT_TARGET in ("dest_channel", "both") and dest_chat_id:
-            tasks.append(send_as_bot(dest_chat_id, alert_text, label="loss alert"))
+            tasks.append(send_as_bot(dest_chat_id, alert_text, label="m2 signal"))
         if REPORT_TARGET in ("alert_chat", "both"):
-            tasks.append(send_as_bot(ALERT_CHAT_ID, alert_text, label="loss alert"))
+            tasks.append(send_as_bot(ALERT_CHAT_ID, alert_text, label="m2 signal"))
 
         if tasks:
             await asyncio.gather(*tasks)
@@ -251,7 +433,8 @@ async def main():
     await preload_channel_histories()
     print(
         f"Userbot ready (sources={len(SOURCE_CHANNELS)}, target={REPORT_TARGET}, "
-        f"alert_chat={ALERT_CHAT_ID})...",
+        f"min_samples={MIN_TRANSITION_SAMPLES}, min_m2_conf={MIN_M2_CONFIDENCE}%, "
+        f"top_pick={REQUIRE_M2_TOP_PICK})...",
         flush=True,
     )
     await client.run_until_disconnected()
