@@ -42,6 +42,7 @@ ALERT_CHAT_ID = int(_raw_alert_chat_id) if _raw_alert_chat_id else 6677697222
 # Where alerts go: "dest_channel" (each mapped destination), "alert_chat", or "both"
 REPORT_TARGET = os.environ.get("REPORT_TARGET", "dest_channel").strip().lower()
 
+STREAK_TARGET = int(os.environ.get("STREAK_TARGET", "4"))
 HISTORY_SCAN_LIMIT = int(os.environ.get("HISTORY_SCAN_LIMIT", "1000"))
 MAX_HISTORY_WINDOW = int(os.environ.get("MAX_HISTORY_WINDOW", "1000"))
 
@@ -90,11 +91,10 @@ def get_active_source_channels() -> list[int]:
 
 SOURCE_CHANNELS = get_active_source_channels()
 
-# Each entry is (outcome, trigger_band)
-channel_history: dict[int, deque[tuple[str, str]]] = defaultdict(
+channel_history: dict[int, deque[str]] = defaultdict(
     lambda: deque(maxlen=MAX_HISTORY_WINDOW)
 )
-channel_loss_count: dict[int, int] = defaultdict(int)
+channel_m2_loss_streak: dict[int, int] = defaultdict(int)
 pending_trigger: dict[int, float] = {}
 
 chat_title_cache: dict[int, str] = {}
@@ -105,6 +105,7 @@ http_client = httpx.AsyncClient(timeout=10.0)
 
 
 def extract_confirmed_trigger(text: str) -> float | None:
+    """Extracts the trigger multiplier from a confirmed signal message."""
     if not text or "SIGNAL CONFIRMED" not in text:
         return None
     match = re.search(
@@ -121,6 +122,13 @@ def extract_confirmed_trigger(text: str) -> float | None:
 
 
 def parse_outcome(text: str) -> str | None:
+    """
+    Extracts final result messages:
+    - 'DIRECT'
+    - 'M1' (Martingale 1)
+    - 'M2' (Martingale 2)
+    - 'LOSS'
+    """
     if not text:
         return None
 
@@ -145,26 +153,41 @@ def parse_outcome(text: str) -> str | None:
     return None
 
 
-def extract_fallback_multiplier(text: str) -> float | None:
-    if not text:
-        return None
-    match = re.search(r"Result:\s*([0-9]+(?:\.[0-9]+)?)\s*x", text, flags=re.IGNORECASE)
-    if not match:
-        return None
-    try:
-        return float(match.group(1))
-    except ValueError:
-        return None
+def extract_result_multiplier(text: str) -> str | None:
+    match = re.search(r"Result:\s*([0-9]+(?:\.[0-9]+)?x)", text, flags=re.IGNORECASE)
+    return match.group(1) if match else None
 
 
-def bucket_trigger_multiplier(mult: float | None) -> str:
-    if mult is None:
-        return "UNK"
-    if mult < 2.0:
-        return "LT2"
-    if mult < 3.0:
-        return "T2_3"
-    return "GE3"
+def format_outcome_name(code: str) -> str:
+    if code == "DIRECT":
+        return "DIRECT"
+    if code == "LOSS":
+        return "LOSS"
+    return f"MARTINGALE {code[1:]}"
+
+
+def record_m2_loss_streak(chat_id: int, outcome: str) -> tuple[bool, int]:
+    """
+    - DIRECT or M1 resets the streak to 0 silently.
+    - M2 or LOSS increments the streak.
+    - Triggers an alert once when streak reaches STREAK_TARGET (default 4),
+      then resets the streak to 0.
+    Returns: (triggered_alert, streak_count)
+    """
+    channel_history[chat_id].append(outcome)
+
+    if outcome in ("DIRECT", "M1"):
+        channel_m2_loss_streak[chat_id] = 0
+        return False, 0
+
+    channel_m2_loss_streak[chat_id] += 1
+    current_streak = channel_m2_loss_streak[chat_id]
+
+    if current_streak >= STREAK_TARGET:
+        channel_m2_loss_streak[chat_id] = 0
+        return True, current_streak
+
+    return False, current_streak
 
 
 def build_message_link(chat_id: int, username: str | None, message_id: int) -> str:
@@ -174,7 +197,7 @@ def build_message_link(chat_id: int, username: str | None, message_id: int) -> s
     return f"https://t.me/c/{clean_id}/{message_id}"
 
 
-async def send_as_bot(target_chat_id: int, text: str, label: str = "loss alert"):
+async def send_as_bot(target_chat_id: int, text: str, label: str = "streak alert"):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": target_chat_id,
@@ -213,7 +236,6 @@ async def preload_channel_histories():
 
             trig: float | None = None
             loaded = 0
-            losses = 0
             for raw in messages:
                 found_trig = extract_confirmed_trigger(raw)
                 if found_trig is not None:
@@ -221,21 +243,16 @@ async def preload_channel_histories():
                     continue
                 outcome = parse_outcome(raw)
                 if outcome:
-                    mult = trig if trig is not None else extract_fallback_multiplier(raw)
-                    band = bucket_trigger_multiplier(mult)
-                    channel_history[chat_id].append((outcome, band))
-                    if outcome == "LOSS":
-                        losses += 1
+                    record_m2_loss_streak(chat_id, outcome)
                     trig = None
                     loaded += 1
 
             if trig is not None:
                 pending_trigger[chat_id] = trig
-            channel_loss_count[chat_id] = losses
 
             print(
-                f"Preloaded {loaded} results ({losses} losses) for "
-                f"[{profile_label} | {title} | {chat_id}]",
+                f"Preloaded {loaded} results for [{profile_label} | {title} | {chat_id}] "
+                f"(m2_loss_streak={channel_m2_loss_streak[chat_id]})",
                 flush=True,
             )
         except Exception as e:
@@ -254,48 +271,59 @@ async def handle_message(event):
         message_text = (event.raw_text or "").strip()
         chat_id = event.chat_id
 
+        # 1. Capture confirmed signal trigger
         trig = extract_confirmed_trigger(message_text)
         if trig is not None:
             pending_trigger[chat_id] = trig
             return
 
+        # 2. Parse final result messages
         outcome = parse_outcome(message_text)
         if outcome is None:
             return
 
         mult = pending_trigger.pop(chat_id, None)
-        if mult is None:
-            mult = extract_fallback_multiplier(message_text)
-        band = bucket_trigger_multiplier(mult)
-        channel_history[chat_id].append((outcome, band))
+        triggered, streak_val = record_m2_loss_streak(chat_id, outcome)
 
-        # Only alert on LOSS
-        if outcome != "LOSS":
+        # DIRECT/M1 reset silently; streaks below STREAK_TARGET send no alert
+        if not triggered:
             return
-
-        channel_loss_count[chat_id] += 1
 
         dest_chat_id = CHANNEL_MAP.get(chat_id)
         profile_label = PROFILE_LABELS.get(chat_id, str(chat_id))
         chat_title = chat_title_cache.get(chat_id) or profile_label
         username = chat_username_cache.get(chat_id)
         msg_link = build_message_link(chat_id, username, event.id)
-        mult_str = f"{mult:.2f}x" if mult is not None else "N/A"
+        result_mult = extract_result_multiplier(message_text)
+        result_label = format_outcome_name(outcome)
+
+        result_line = (
+            f"🏆 Last Result: {result_label} ({result_mult})"
+            if result_mult
+            else f"🏆 Last Result: {result_label}"
+        )
+        trigger_line = (
+            f"💰 Last Trigger: {mult:.2f}x\n" if mult is not None else ""
+        )
 
         alert_text = (
-            f"🚨 LOSS DETECTED\n"
+            f"🚨 {streak_val} M2/LOSS RESULTS IN A ROW (NO DIRECT/M1)\n"
             f"📌 Channel: {chat_title} ({profile_label})\n"
-            f"💰 Trigger: {mult_str} [{band}]\n"
+            f"{result_line}\n"
+            f"{trigger_line}"
             f"🔗 Source Link: {msg_link}"
         )
 
-        print(f"[{profile_label} | {chat_title}] LOSS ({mult_str})", flush=True)
+        print(
+            f"[{profile_label} | {chat_title}] {streak_val} M2/LOSS in a row ({outcome})",
+            flush=True,
+        )
 
         tasks = []
         if REPORT_TARGET in ("dest_channel", "both") and dest_chat_id:
-            tasks.append(send_as_bot(dest_chat_id, alert_text, label="loss alert"))
+            tasks.append(send_as_bot(dest_chat_id, alert_text, label="streak alert"))
         if REPORT_TARGET in ("alert_chat", "both"):
-            tasks.append(send_as_bot(ALERT_CHAT_ID, alert_text, label="loss alert"))
+            tasks.append(send_as_bot(ALERT_CHAT_ID, alert_text, label="streak alert"))
 
         if tasks:
             await asyncio.gather(*tasks)
@@ -316,7 +344,7 @@ async def main():
     await preload_channel_histories()
     print(
         f"Userbot ready (sources={len(SOURCE_CHANNELS)}, target={REPORT_TARGET}, "
-        f"alert_chat={ALERT_CHAT_ID})...",
+        f"streak_target={STREAK_TARGET}, alert_chat={ALERT_CHAT_ID})...",
         flush=True,
     )
     await client.run_until_disconnected()
