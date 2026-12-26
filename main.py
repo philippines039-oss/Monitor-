@@ -31,7 +31,7 @@ API_HASH = os.environ.get("API_HASH", "5fa9f963c45b1bd24f1944f83ed70a1f")
 
 SESSION_STRING = os.environ.get(
     "SESSION_STRING",
-    "1BJWap1sBu7ksrCB7NClt63hRQV5UblKqUdOsd6x-M_lQQ52lZe92ATd2aiNi-sA2s4XJ-1KUkdAw9A5_GNludH0dLBuVkQjkwwG7r_NpKrDv6aEHroaw5Ons_sVRMeSKfJmG-O2G7d_3Yo9Tnz74N9qX3TfkVNRmde6hPniky4PpKTIKlkeBgqqsTXbTYfdqUCknlWgKv-YjCf0disfKJkkwU4UbZtoSQnESIezL_quZTy_uNGGWGhm5l0dMNvwtW0Ps9b0iEf6oGEuL3e8KbregR_4xzJqseg7fs0Bo3zvin7QUcntg19m1Y6TCpr8InhtgeN_uTVqy81eoZvKyaAfEiMHSWoA=",
+    "1BJWap1wBuyJ-Om8NBZrYYEUo7pn4WaMttwyNg7OQJ0KlsWZw_L2-BaBvueSmaAnXIPJjP5oOO1kZrrkm1Pc0MvBMepIBejQPk_SlSDGLg5mJTBS-z2RpYl4jTN03seNtFueqXPiiS6XGVKJIvaURsxBjrarokmQHB8zCcQW7BP0qej9v8kohqD-YoOO41Pm0ll6QNfGUd1giqKPnwqCBZotR_t1tG4EF9jmpc7Dv2iYU7ZUlfuRjPlQUZ9PnHCmfN2SgS8N_yXpWfJWd-daBa9v_6eGpWmRfhRJ32Zc-90wxIkdSAEzHwcgX3779Yf5Dhm02p4prwQn3Ed_Yr2Diq4xkNsL421U=",
 )
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "5821223676:AAFNcEr4xSk6Iv1TPFfPcqOUfFsYKhB8-NA")
@@ -96,10 +96,10 @@ SOURCE_CHANNELS = get_active_source_channels()
 channel_history: dict[int, deque[str]] = defaultdict(
     lambda: deque(maxlen=MAX_HISTORY_WINDOW)
 )
-# Consecutive DIRECT / M1 count since the last M2 / LOSS
+# Consecutive DIRECT / M1 / M2 count since the last LOSS
 gap_since_anchor: dict[int, int] = defaultdict(int)
-# Consecutive M2 / LOSS count in a row
-channel_m2_loss_streak: dict[int, int] = defaultdict(int)
+# Consecutive LOSS count in a row
+channel_loss_streak: dict[int, int] = defaultdict(int)
 # Active countdown trackers: list of dicts {"anchor": str, "prior_dm1": int, "gap": int, "remaining": int, "trigger": float | None}
 active_trackers: dict[int, list[dict]] = defaultdict(list)
 # Per-channel stats: {"wins": int, "losses": int}
@@ -162,10 +162,10 @@ def process_gap_signal(
     """
     1. Advances active countdown trackers by 1 game.
        When a tracker hits 0:
-       - DIRECT or M1 => WIN
-       - M2 or LOSS   => LOSS
-    2. On DIRECT / M1: increments gap_since_anchor, resets channel_m2_loss_streak.
-    3. On M2 / LOSS: increments channel_m2_loss_streak; if streak <= MAX_ANCHOR_STREAK_TO_START
+       - DIRECT, M1, or M2 => WIN
+       - LOSS              => LOSS
+    2. On DIRECT / M1 / M2: increments gap_since_anchor, resets channel_loss_streak.
+    3. On LOSS: increments channel_loss_streak; if streak <= MAX_ANCHOR_STREAK_TO_START
        and prior_dm1 > 0, sets countdown gap = prior_dm1 + 1 and starts if gap >= MIN_START_COUNTDOWN.
        Resets gap_since_anchor = 0.
     """
@@ -178,7 +178,7 @@ def process_gap_signal(
     for tr in active_trackers[chat_id]:
         tr["remaining"] -= 1
         if tr["remaining"] <= 0:
-            is_win = outcome in ("DIRECT", "M1")
+            is_win = outcome in ("DIRECT", "M1", "M2")
             if is_win:
                 channel_stats[chat_id]["wins"] += 1
             else:
@@ -207,23 +207,20 @@ def process_gap_signal(
             remaining_trackers.append(tr)
     active_trackers[chat_id] = remaining_trackers
 
-    # 2. Update counters; on non-streak M2 / LOSS after wins, countdown = prior_dm1 + 1
-    if outcome in ("DIRECT", "M1"):
-        gap_since_anchor[chat_id] += 1
-        channel_m2_loss_streak[chat_id] = 0
-    else:
-        channel_m2_loss_streak[chat_id] += 1
+    # 2. Update counters; ONLY LOSS acts as an anchor
+    if outcome == "LOSS":
+        channel_loss_streak[chat_id] += 1
         prior_dm1 = gap_since_anchor[chat_id]
         gap_since_anchor[chat_id] = 0
 
         if (
-            channel_m2_loss_streak[chat_id] <= MAX_ANCHOR_STREAK_TO_START
+            channel_loss_streak[chat_id] <= MAX_ANCHOR_STREAK_TO_START
             and prior_dm1 > 0
         ):
             gap = prior_dm1 + 1
             if gap >= MIN_START_COUNTDOWN:
                 new_tr = {
-                    "anchor": outcome,
+                    "anchor": "LOSS",
                     "prior_dm1": prior_dm1,
                     "gap": gap,
                     "remaining": gap,
@@ -231,6 +228,9 @@ def process_gap_signal(
                 }
                 active_trackers[chat_id].append(new_tr)
                 started.append(dict(new_tr))
+    else:
+        gap_since_anchor[chat_id] += 1
+        channel_loss_streak[chat_id] = 0
 
     return started, completed
 
@@ -413,7 +413,7 @@ async def main():
     await preload_channel_histories()
     print(
         f"Userbot ready (sources={len(SOURCE_CHANNELS)}, target={REPORT_TARGET}, "
-        f"min_cd={MIN_START_COUNTDOWN}, max_anchor_streak={MAX_ANCHOR_STREAK_TO_START})...",
+        f"min_cd={MIN_START_COUNTDOWN}, max_loss_streak={MAX_ANCHOR_STREAK_TO_START})...",
         flush=True,
     )
     await client.run_until_disconnected()
