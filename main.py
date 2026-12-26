@@ -45,11 +45,8 @@ REPORT_TARGET = os.environ.get("REPORT_TARGET", "dest_channel").strip().lower()
 HISTORY_SCAN_LIMIT = int(os.environ.get("HISTORY_SCAN_LIMIT", "1000"))
 MAX_HISTORY_WINDOW = int(os.environ.get("MAX_HISTORY_WINDOW", "1000"))
 MIN_TRANSITION_SAMPLES = int(os.environ.get("MIN_TRANSITION_SAMPLES", "5"))
-# Minimum empirical probability (%) for M2 to trigger a 2-Martingale signal
-MIN_M2_CONFIDENCE = float(os.environ.get("MIN_M2_CONFIDENCE", "25.0"))
-# If true, only fires when M2 is the #1 most frequent next outcome; if false, fires whenever m2_prob >= MIN_M2_CONFIDENCE
-REQUIRE_M2_TOP_PICK = (
-    os.environ.get("REQUIRE_M2_TOP_PICK", "true").strip().lower() == "true"
+PREDICT_ON_EVERY_RESULT = (
+    os.environ.get("PREDICT_ON_EVERY_RESULT", "true").strip().lower() == "true"
 )
 
 # Source = signal monitor output channel; Destination = alert reporting channel
@@ -97,7 +94,7 @@ def get_active_source_channels() -> list[int]:
 
 SOURCE_CHANNELS = get_active_source_channels()
 
-# Each entry is (outcome, trigger_band), e.g. ("M1", "LT2")
+# Each entry is (outcome, trigger_band), e.g. ("DIRECT", "LT2")
 channel_history: dict[int, deque[tuple[str, str]]] = defaultdict(
     lambda: deque(maxlen=MAX_HISTORY_WINDOW)
 )
@@ -181,27 +178,18 @@ def bucket_trigger_multiplier(mult: float | None) -> str:
     return "GE3"
 
 
-def _evaluate_counts(
+def _format_prediction(
     counts: Counter[str], model_label: str, context_label: str
 ) -> dict | None:
     total = sum(counts.values())
     if total < MIN_TRANSITION_SAMPLES:
         return None
-
-    top_outcome, top_count = counts.most_common(1)[0]
-    m2_count = counts.get("M2", 0)
-    m2_prob = (m2_count / total) * 100.0
-
-    if REQUIRE_M2_TOP_PICK and top_outcome != "M2":
-        return None
-    if m2_prob < MIN_M2_CONFIDENCE:
-        return None
-
+    predicted, count = counts.most_common(1)[0]
+    confidence = (count / total) * 100.0
     dist_str = ", ".join(f"{k}:{v}" for k, v in counts.most_common())
     return {
-        "pick": "M2 (2-MARTINGALE)",
-        "m2_prob": m2_prob,
-        "top_prob": (top_count / total) * 100.0,
+        "predicted": predicted,
+        "confidence": confidence,
         "samples": total,
         "model": model_label,
         "context": context_label,
@@ -209,10 +197,10 @@ def _evaluate_counts(
     }
 
 
-def predict_m2_from_history(chat_id: int) -> dict | None:
+def predict_next_outcome(chat_id: int) -> dict | None:
     """
-    Uses rolling (outcome, trigger_band) history with multi-level Markov backoff
-    to pick M2 (2-Martingale) when historical transitions support it.
+    Predicts the next outcome from {'DIRECT', 'M1', 'M2', 'LOSS'} using rolling
+    (outcome, trigger_band) history with multi-level Markov backoff.
     """
     hist = list(channel_history[chat_id])
     if len(hist) < 2:
@@ -233,7 +221,7 @@ def predict_m2_from_history(chat_id: int) -> dict | None:
                 hist[i + 1][1],
             ) == key_o2:
                 counts[hist[i + 2][0]] += 1
-        res = _evaluate_counts(
+        res = _format_prediction(
             counts,
             model_label="Markov-2+Trig",
             context_label=f"{prev_out}[{prev_band}] -> {last_out}[{last_band}]",
@@ -247,7 +235,7 @@ def predict_m2_from_history(chat_id: int) -> dict | None:
     for i in range(len(hist) - 1):
         if (hist[i][0], hist[i][1]) == key_o1:
             counts[hist[i + 1][0]] += 1
-    res = _evaluate_counts(
+    res = _format_prediction(
         counts,
         model_label="Markov-1+Trig",
         context_label=f"{last_out}[{last_band}]",
@@ -262,7 +250,7 @@ def predict_m2_from_history(chat_id: int) -> dict | None:
         for i in range(len(hist) - 2):
             if (hist[i][0], hist[i + 1][0]) == (prev_out, last_out):
                 counts[hist[i + 2][0]] += 1
-        res = _evaluate_counts(
+        res = _format_prediction(
             counts,
             model_label="Markov-2",
             context_label=f"{prev_out} -> {last_out}",
@@ -275,7 +263,7 @@ def predict_m2_from_history(chat_id: int) -> dict | None:
     for i in range(len(hist) - 1):
         if hist[i][0] == last_out:
             counts[hist[i + 1][0]] += 1
-    return _evaluate_counts(
+    return _format_prediction(
         counts,
         model_label="Markov-1",
         context_label=last_out,
@@ -289,7 +277,7 @@ def build_message_link(chat_id: int, username: str | None, message_id: int) -> s
     return f"https://t.me/c/{clean_id}/{message_id}"
 
 
-async def send_as_bot(target_chat_id: int, text: str, label: str = "m2 signal"):
+async def send_as_bot(target_chat_id: int, text: str, label: str = "prediction"):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": target_chat_id,
@@ -382,8 +370,10 @@ async def handle_message(event):
 
         channel_history[chat_id].append((outcome, band))
 
-        # 3. Predict strictly for 2-Martingale (M2) using history
-        pred = predict_m2_from_history(chat_id)
+        if not PREDICT_ON_EVERY_RESULT and outcome not in ("LOSS", "M2"):
+            return
+
+        pred = predict_next_outcome(chat_id)
         if pred is None:
             return
 
@@ -395,24 +385,24 @@ async def handle_message(event):
         mult_str = f"{mult:.2f}x" if mult is not None else "N/A"
 
         alert_text = (
-            f"🎯 {pred['pick']} SIGNAL ({pred['model']})\n"
+            f"🔮 4-WAY FORECAST ({pred['model']})\n"
             f"📌 Channel: {chat_title} ({profile_label})\n"
             f"📥 Last: {outcome} | Trigger: {mult_str} [{band}]\n"
-            f"📊 M2 Share: {pred['m2_prob']:.1f}% | Context [{pred['context']}]: "
-            f"{pred['distribution']} (n={pred['samples']})\n"
+            f"🎯 Next Likely: {pred['predicted']} ({pred['confidence']:.1f}%)\n"
+            f"📊 Context [{pred['context']}]: {pred['distribution']} (n={pred['samples']})\n"
             f"🔗 Source Link: {msg_link}"
         )
 
         print(
-            f"[{profile_label}] M2 signal ({pred['m2_prob']:.1f}%, n={pred['samples']})",
+            f"[{profile_label}] last={outcome} -> next={pred['predicted']} ({pred['confidence']:.1f}%)",
             flush=True,
         )
 
         tasks = []
         if REPORT_TARGET in ("dest_channel", "both") and dest_chat_id:
-            tasks.append(send_as_bot(dest_chat_id, alert_text, label="m2 signal"))
+            tasks.append(send_as_bot(dest_chat_id, alert_text, label="prediction"))
         if REPORT_TARGET in ("alert_chat", "both"):
-            tasks.append(send_as_bot(ALERT_CHAT_ID, alert_text, label="m2 signal"))
+            tasks.append(send_as_bot(ALERT_CHAT_ID, alert_text, label="prediction"))
 
         if tasks:
             await asyncio.gather(*tasks)
@@ -433,8 +423,7 @@ async def main():
     await preload_channel_histories()
     print(
         f"Userbot ready (sources={len(SOURCE_CHANNELS)}, target={REPORT_TARGET}, "
-        f"min_samples={MIN_TRANSITION_SAMPLES}, min_m2_conf={MIN_M2_CONFIDENCE}%, "
-        f"top_pick={REQUIRE_M2_TOP_PICK})...",
+        f"min_samples={MIN_TRANSITION_SAMPLES}, every_result={PREDICT_ON_EVERY_RESULT})...",
         flush=True,
     )
     await client.run_until_disconnected()
