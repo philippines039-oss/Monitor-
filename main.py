@@ -129,6 +129,10 @@ def normalize_event_minute(event_date: datetime | None) -> datetime:
     return dt.replace(second=0, microsecond=0)
 
 
+def format_time_12h(dt: datetime) -> str:
+    return dt.strftime("%I:%M %p").lstrip("0")
+
+
 def extract_confirmed_trigger(text: str) -> float | None:
     if not text or "SIGNAL CONFIRMED" not in text:
         return None
@@ -212,7 +216,7 @@ def format_stats_block(chat_id: int) -> str:
     )
 
 
-async def send_as_bot(target_chat_id: int, text: str, label: str = "loss alert") -> int | None:
+async def send_as_bot(target_chat_id: int, text: str, label: str = "alert") -> int | None:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": target_chat_id,
@@ -296,7 +300,7 @@ async def expired_warning_watcher_loop():
                     waiting_for_play_result[chat_id] = None
                     await clear_channel_warnings(
                         chat_id,
-                        f"no result during {target_minute.strftime('%H:%M')}",
+                        f"no result during {format_time_12h(target_minute)}",
                     )
         except Exception as exc:
             print(f"Warning cleanup loop error: {exc}", flush=True)
@@ -383,7 +387,7 @@ async def handle_message(event):
             waiting_for_play_result[chat_id] = None
             await clear_channel_warnings(
                 chat_id,
-                f"no result during {target_play_minute.strftime('%H:%M')}",
+                f"no result during {format_time_12h(target_play_minute)}",
             )
             target_play_minute = None
 
@@ -404,13 +408,13 @@ async def handle_message(event):
                     warn_text = (
                         f"⏳ PRE-PLAY SIGNAL WARNING\n"
                         f"📌 Channel: {chat_title} ({profile_label})\n"
-                        f"💰 Signal Trigger: {trig:.2f}x at {event_minute.strftime('%H:%M')}\n"
-                        f"🕒 Play Resumes: {resume_at.strftime('%H:%M')} ({mins_left} min left)\n"
+                        f"💰 Signal Trigger: {trig:.2f}x at {format_time_12h(event_minute)}\n"
+                        f"🕒 Play Resumes: {format_time_12h(resume_at)} ({mins_left} min left)\n"
                         f"🔗 Source Link: {msg_link}"
                     )
                     print(
-                        f"[{profile_label}] Signal {trig:.2f}x at {event_minute.strftime('%H:%M')} "
-                        f"inside {SIGNAL_WARN_MINUTES}m window before {resume_at.strftime('%H:%M')}",
+                        f"[{profile_label}] Signal {trig:.2f}x at {format_time_12h(event_minute)} "
+                        f"inside {SIGNAL_WARN_MINUTES}m window before {format_time_12h(resume_at)}",
                         flush=True,
                     )
                     sent_refs = await dispatch_alert(chat_id, warn_text, label="pre-play warning")
@@ -428,7 +432,7 @@ async def handle_message(event):
         channel_history[chat_id].append((outcome, band))
         mult_str = f"{mult:.2f}x" if mult is not None else "N/A"
 
-        # Strictly match inside the exact target minute (e.g. 10:45 gan gan)
+        # Strictly match inside the exact target minute (e.g. 10:45 AM gan gan)
         if target_play_minute is not None and event_minute == target_play_minute:
             waiting_for_play_result[chat_id] = None
             warning_msg_refs.pop(chat_id, None)
@@ -443,12 +447,12 @@ async def handle_message(event):
                 f"{outcome_label}\n"
                 f"📌 Channel: {chat_title} ({profile_label})\n"
                 f"💰 Trigger: {mult_str} [{band}]\n"
-                f"🕒 Result Time: {event_minute.strftime('%H:%M')} (Play Target: {target_play_minute.strftime('%H:%M')})\n"
+                f"🕒 Result Time: {format_time_12h(event_minute)} (Play Target: {format_time_12h(target_play_minute)})\n"
                 f"🔗 Source Link: {msg_link}\n\n"
                 f"{format_stats_block(chat_id)}"
             )
             print(
-                f"[{profile_label}] Tracked result at {event_minute.strftime('%H:%M')}: {outcome_label}",
+                f"[{profile_label}] Tracked result at {format_time_12h(event_minute)}: {outcome_label}",
                 flush=True,
             )
             await dispatch_alert(chat_id, result_text, label="tracked result")
@@ -460,7 +464,7 @@ async def handle_message(event):
                 loss_warned_for_window[chat_id] = None
             return
 
-        # Standard LOSS alert outside a tracked play result
+        # Standalone LOSS outside a tracked play: arm cooldown silently (no Telegram alert)
         if outcome != "LOSS":
             return
 
@@ -469,21 +473,11 @@ async def handle_message(event):
         loss_resume_at[chat_id] = resume_at
         loss_warned_for_window[chat_id] = None
 
-        alert_text = (
-            f"🚨 LOSS DETECTED\n"
-            f"📌 Channel: {chat_title} ({profile_label})\n"
-            f"💰 Trigger: {mult_str} [{band}]\n"
-            f"🕒 Loss Time: {event_minute.strftime('%H:%M')} | Play At: {resume_at.strftime('%H:%M')} "
-            f"(+{LOSS_COOLDOWN_MINUTES}m)\n"
-            f"🔗 Source Link: {msg_link}"
-        )
-
         print(
-            f"[{profile_label} | {chat_title}] LOSS ({mult_str}) at {event_minute.strftime('%H:%M')} "
-            f"-> play at {resume_at.strftime('%H:%M')}",
+            f"[{profile_label} | {chat_title}] LOSS ({mult_str}) at {format_time_12h(event_minute)} "
+            f"-> silent cooldown until {format_time_12h(resume_at)}",
             flush=True,
         )
-        await dispatch_alert(chat_id, alert_text, label="loss alert")
     except Exception:
         print("Error handling incoming message:", flush=True)
         traceback.print_exc()
