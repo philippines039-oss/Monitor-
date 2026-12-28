@@ -1,6 +1,5 @@
 import asyncio
 from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
 import os
 import re
 from threading import Thread
@@ -45,12 +44,6 @@ REPORT_TARGET = os.environ.get("REPORT_TARGET", "dest_channel").strip().lower()
 
 HISTORY_SCAN_LIMIT = int(os.environ.get("HISTORY_SCAN_LIMIT", "1000"))
 MAX_HISTORY_WINDOW = int(os.environ.get("MAX_HISTORY_WINDOW", "1000"))
-
-# Loss cooldown & pre-play signal warning window in whole minutes (WAT = UTC+1)
-LOSS_COOLDOWN_MINUTES = int(float(os.environ.get("LOSS_COOLDOWN_MINUTES", "10")))
-SIGNAL_WARN_MINUTES = int(float(os.environ.get("SIGNAL_WARN_MINUTES", "1")))
-WARNING_CLEANUP_POLL_SECONDS = int(float(os.environ.get("WARNING_CLEANUP_POLL_SECONDS", "5")))
-WAT_TZ = timezone(timedelta(hours=int(os.environ.get("TZ_OFFSET_HOURS", "1"))))
 
 # Source = signal monitor output channel; Destination = alert reporting channel
 CHANNEL_MAP = {
@@ -104,33 +97,11 @@ channel_history: dict[int, deque[tuple[str, str]]] = defaultdict(
 channel_loss_count: dict[int, int] = defaultdict(int)
 pending_trigger: dict[int, float] = {}
 
-# Per-channel post-loss lockout & tracked play result stats
-loss_resume_at: dict[int, datetime] = {}
-loss_warned_for_window: dict[int, datetime | None] = {}
-waiting_for_play_result: dict[int, datetime | None] = {}
-warning_msg_refs: dict[int, list[tuple[int, int]]] = defaultdict(list)
-play_wins: dict[int, int] = defaultdict(int)
-play_losses: dict[int, int] = defaultdict(int)
-
 chat_title_cache: dict[int, str] = {}
 chat_username_cache: dict[int, str | None] = {}
 
 client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 http_client = httpx.AsyncClient(timeout=10.0)
-
-
-def normalize_event_minute(event_date: datetime | None) -> datetime:
-    if event_date is None:
-        dt = datetime.now(WAT_TZ)
-    elif event_date.tzinfo is None:
-        dt = event_date.replace(tzinfo=timezone.utc).astimezone(WAT_TZ)
-    else:
-        dt = event_date.astimezone(WAT_TZ)
-    return dt.replace(second=0, microsecond=0)
-
-
-def format_time_12h(dt: datetime) -> str:
-    return dt.strftime("%I:%M %p").lstrip("0")
 
 
 def extract_confirmed_trigger(text: str) -> float | None:
@@ -203,20 +174,7 @@ def build_message_link(chat_id: int, username: str | None, message_id: int) -> s
     return f"https://t.me/c/{clean_id}/{message_id}"
 
 
-def format_stats_block(chat_id: int) -> str:
-    wins = play_wins[chat_id]
-    losses = play_losses[chat_id]
-    total = wins + losses
-    rate = (wins / total * 100.0) if total > 0 else 0.0
-    return (
-        f"📊 STATS (Tracked Plays):\n"
-        f"✅ Wins: {wins}\n"
-        f"❌ Losses: {losses}\n"
-        f"📈 Success Rate: {rate:.2f}%"
-    )
-
-
-async def send_as_bot(target_chat_id: int, text: str, label: str = "alert") -> int | None:
+async def send_as_bot(target_chat_id: int, text: str, label: str = "loss alert"):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": target_chat_id,
@@ -230,81 +188,10 @@ async def send_as_bot(target_chat_id: int, text: str, label: str = "alert") -> i
                 f"Bot API rejected {label} to {target_chat_id} ({resp.status_code}): {resp.text}",
                 flush=True,
             )
-            return None
-        print(f"Bot sent {label} to {target_chat_id}", flush=True)
-        data = resp.json()
-        result = data.get("result") if isinstance(data, dict) else None
-        msg_id = result.get("message_id") if isinstance(result, dict) else None
-        return int(msg_id) if isinstance(msg_id, int) else None
+        else:
+            print(f"Bot sent {label} to {target_chat_id}", flush=True)
     except Exception as e:
         print(f"Failed bot {label} to {target_chat_id}: {e}", flush=True)
-        return None
-
-
-async def delete_as_bot(target_chat_id: int, message_id: int, label: str = "signal warning"):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/deleteMessage"
-    payload = {
-        "chat_id": target_chat_id,
-        "message_id": message_id,
-    }
-    try:
-        resp = await http_client.post(url, json=payload)
-        if resp.status_code != 200:
-            print(
-                f"Bot API could not delete {label} {message_id} in {target_chat_id} "
-                f"({resp.status_code}): {resp.text}",
-                flush=True,
-            )
-        else:
-            print(f"Bot deleted {label} {message_id} in {target_chat_id}", flush=True)
-    except Exception as e:
-        print(f"Failed deleting {label} {message_id} in {target_chat_id}: {e}", flush=True)
-
-
-async def dispatch_alert(chat_id: int, text: str, label: str) -> list[tuple[int, int]]:
-    dest_chat_id = CHANNEL_MAP.get(chat_id)
-    targets: list[int] = []
-    if REPORT_TARGET in ("dest_channel", "both") and dest_chat_id:
-        targets.append(dest_chat_id)
-    if REPORT_TARGET in ("alert_chat", "both") and ALERT_CHAT_ID not in targets:
-        targets.append(ALERT_CHAT_ID)
-    if not targets:
-        return []
-
-    msg_ids = await asyncio.gather(
-        *(send_as_bot(target_id, text, label=label) for target_id in targets)
-    )
-    return [
-        (target_id, msg_id)
-        for target_id, msg_id in zip(targets, msg_ids)
-        if msg_id is not None
-    ]
-
-
-async def clear_channel_warnings(chat_id: int, reason: str):
-    refs = warning_msg_refs.pop(chat_id, [])
-    if not refs:
-        return
-    print(f"[{PROFILE_LABELS.get(chat_id, chat_id)}] Auto-deleting {len(refs)} warning(s) ({reason}).", flush=True)
-    await asyncio.gather(
-        *(delete_as_bot(target_id, msg_id) for target_id, msg_id in refs)
-    )
-
-
-async def expired_warning_watcher_loop():
-    while True:
-        try:
-            now_minute = normalize_event_minute(datetime.now(WAT_TZ))
-            for chat_id, target_minute in list(waiting_for_play_result.items()):
-                if target_minute is not None and now_minute > target_minute:
-                    waiting_for_play_result[chat_id] = None
-                    await clear_channel_warnings(
-                        chat_id,
-                        f"no result during {format_time_12h(target_minute)}",
-                    )
-        except Exception as exc:
-            print(f"Warning cleanup loop error: {exc}", flush=True)
-        await asyncio.sleep(WARNING_CLEANUP_POLL_SECONDS)
 
 
 async def preload_channel_histories():
@@ -314,21 +201,20 @@ async def preload_channel_histories():
     )
     for chat_id in SOURCE_CHANNELS:
         profile_label = PROFILE_LABELS.get(chat_id, str(chat_id))
-        messages: list[tuple[str, datetime]] = []
+        messages: list[str] = []
         try:
             entity = await client.get_entity(chat_id)
             title = getattr(entity, "title", None) or profile_label
             chat_title_cache[chat_id] = title
             chat_username_cache[chat_id] = getattr(entity, "username", None)
             async for msg in client.iter_messages(entity, limit=HISTORY_SCAN_LIMIT):
-                messages.append((msg.raw_text or "", normalize_event_minute(msg.date)))
+                messages.append(msg.raw_text or "")
             messages.reverse()
 
             trig: float | None = None
             loaded = 0
             losses = 0
-            last_loss_minute: datetime | None = None
-            for raw, msg_minute in messages:
+            for raw in messages:
                 found_trig = extract_confirmed_trigger(raw)
                 if found_trig is not None:
                     trig = found_trig
@@ -340,19 +226,12 @@ async def preload_channel_histories():
                     channel_history[chat_id].append((outcome, band))
                     if outcome == "LOSS":
                         losses += 1
-                        last_loss_minute = msg_minute
                     trig = None
                     loaded += 1
 
             if trig is not None:
                 pending_trigger[chat_id] = trig
             channel_loss_count[chat_id] = losses
-
-            if last_loss_minute is not None:
-                resume_at = last_loss_minute + timedelta(minutes=LOSS_COOLDOWN_MINUTES)
-                now_minute = normalize_event_minute(datetime.now(WAT_TZ))
-                if now_minute < resume_at:
-                    loss_resume_at[chat_id] = resume_at
 
             print(
                 f"Preloaded {loaded} results ({losses} losses) for "
@@ -374,51 +253,10 @@ async def handle_message(event):
     try:
         message_text = (event.raw_text or "").strip()
         chat_id = event.chat_id
-        event_minute = normalize_event_minute(event.date)
-
-        profile_label = PROFILE_LABELS.get(chat_id, str(chat_id))
-        chat_title = chat_title_cache.get(chat_id) or profile_label
-        username = chat_username_cache.get(chat_id)
-        msg_link = build_message_link(chat_id, username, event.id)
-
-        # Clean up any expired tracked warning before processing a new message
-        target_play_minute = waiting_for_play_result.get(chat_id)
-        if target_play_minute is not None and event_minute > target_play_minute:
-            waiting_for_play_result[chat_id] = None
-            await clear_channel_warnings(
-                chat_id,
-                f"no result during {format_time_12h(target_play_minute)}",
-            )
-            target_play_minute = None
 
         trig = extract_confirmed_trigger(message_text)
         if trig is not None:
             pending_trigger[chat_id] = trig
-
-            resume_at = loss_resume_at.get(chat_id)
-            if resume_at and event_minute < resume_at:
-                mins_left = int((resume_at - event_minute).total_seconds() // 60)
-                warn_window_start = resume_at - timedelta(minutes=SIGNAL_WARN_MINUTES)
-                already_warned = loss_warned_for_window.get(chat_id) == resume_at
-
-                if warn_window_start <= event_minute and not already_warned:
-                    loss_warned_for_window[chat_id] = resume_at
-                    waiting_for_play_result[chat_id] = resume_at
-                    warning_msg_refs[chat_id].clear()
-                    warn_text = (
-                        f"⏳ PRE-PLAY SIGNAL WARNING\n"
-                        f"📌 Channel: {chat_title} ({profile_label})\n"
-                        f"💰 Signal Trigger: {trig:.2f}x at {format_time_12h(event_minute)}\n"
-                        f"🕒 Play Resumes: {format_time_12h(resume_at)} ({mins_left} min left)\n"
-                        f"🔗 Source Link: {msg_link}"
-                    )
-                    print(
-                        f"[{profile_label}] Signal {trig:.2f}x at {format_time_12h(event_minute)} "
-                        f"inside {SIGNAL_WARN_MINUTES}m window before {format_time_12h(resume_at)}",
-                        flush=True,
-                    )
-                    sent_refs = await dispatch_alert(chat_id, warn_text, label="pre-play warning")
-                    warning_msg_refs[chat_id].extend(sent_refs)
             return
 
         outcome = parse_outcome(message_text)
@@ -430,54 +268,37 @@ async def handle_message(event):
             mult = extract_fallback_multiplier(message_text)
         band = bucket_trigger_multiplier(mult)
         channel_history[chat_id].append((outcome, band))
-        mult_str = f"{mult:.2f}x" if mult is not None else "N/A"
 
-        # Strictly match inside the exact target minute (e.g. 10:45 AM gan gan)
-        if target_play_minute is not None and event_minute == target_play_minute:
-            waiting_for_play_result[chat_id] = None
-            warning_msg_refs.pop(chat_id, None)
-            if outcome in ("DIRECT", "M1", "M2"):
-                play_wins[chat_id] += 1
-                outcome_label = f"✅ WIN ({outcome})"
-            else:
-                play_losses[chat_id] += 1
-                outcome_label = "❌ LOSS"
-
-            result_text = (
-                f"{outcome_label}\n"
-                f"📌 Channel: {chat_title} ({profile_label})\n"
-                f"💰 Trigger: {mult_str} [{band}]\n"
-                f"🕒 Result Time: {format_time_12h(event_minute)} (Play Target: {format_time_12h(target_play_minute)})\n"
-                f"🔗 Source Link: {msg_link}\n\n"
-                f"{format_stats_block(chat_id)}"
-            )
-            print(
-                f"[{profile_label}] Tracked result at {format_time_12h(event_minute)}: {outcome_label}",
-                flush=True,
-            )
-            await dispatch_alert(chat_id, result_text, label="tracked result")
-
-            if outcome == "LOSS":
-                channel_loss_count[chat_id] += 1
-                resume_at = event_minute + timedelta(minutes=LOSS_COOLDOWN_MINUTES)
-                loss_resume_at[chat_id] = resume_at
-                loss_warned_for_window[chat_id] = None
-            return
-
-        # Standalone LOSS outside a tracked play: arm cooldown silently (no Telegram alert)
+        # Only alert on LOSS
         if outcome != "LOSS":
             return
 
         channel_loss_count[chat_id] += 1
-        resume_at = event_minute + timedelta(minutes=LOSS_COOLDOWN_MINUTES)
-        loss_resume_at[chat_id] = resume_at
-        loss_warned_for_window[chat_id] = None
 
-        print(
-            f"[{profile_label} | {chat_title}] LOSS ({mult_str}) at {format_time_12h(event_minute)} "
-            f"-> silent cooldown until {format_time_12h(resume_at)}",
-            flush=True,
+        dest_chat_id = CHANNEL_MAP.get(chat_id)
+        profile_label = PROFILE_LABELS.get(chat_id, str(chat_id))
+        chat_title = chat_title_cache.get(chat_id) or profile_label
+        username = chat_username_cache.get(chat_id)
+        msg_link = build_message_link(chat_id, username, event.id)
+        mult_str = f"{mult:.2f}x" if mult is not None else "N/A"
+
+        alert_text = (
+            f"🚨 LOSS DETECTED\n"
+            f"📌 Channel: {chat_title} ({profile_label})\n"
+            f"💰 Trigger: {mult_str} [{band}]\n"
+            f"🔗 Source Link: {msg_link}"
         )
+
+        print(f"[{profile_label} | {chat_title}] LOSS ({mult_str})", flush=True)
+
+        tasks = []
+        if REPORT_TARGET in ("dest_channel", "both") and dest_chat_id:
+            tasks.append(send_as_bot(dest_chat_id, alert_text, label="loss alert"))
+        if REPORT_TARGET in ("alert_chat", "both"):
+            tasks.append(send_as_bot(ALERT_CHAT_ID, alert_text, label="loss alert"))
+
+        if tasks:
+            await asyncio.gather(*tasks)
     except Exception:
         print("Error handling incoming message:", flush=True)
         traceback.print_exc()
@@ -493,18 +314,12 @@ async def main():
     print("Userbot authorized. Loading dialogs...", flush=True)
     await client.get_dialogs(limit=100)
     await preload_channel_histories()
-    cleanup_task = asyncio.create_task(expired_warning_watcher_loop())
     print(
         f"Userbot ready (sources={len(SOURCE_CHANNELS)}, target={REPORT_TARGET}, "
-        f"alert_chat={ALERT_CHAT_ID}, cooldown={LOSS_COOLDOWN_MINUTES}m, "
-        f"warn_before={SIGNAL_WARN_MINUTES}m)...",
+        f"alert_chat={ALERT_CHAT_ID})...",
         flush=True,
     )
-    try:
-        await client.run_until_disconnected()
-    finally:
-        cleanup_task.cancel()
-        await asyncio.gather(cleanup_task, return_exceptions=True)
+    await client.run_until_disconnected()
 
 
 if __name__ == "__main__":
