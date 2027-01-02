@@ -145,6 +145,10 @@ def parse_outcome(text: str) -> str | None:
     return None
 
 
+def is_win(outcome: str) -> bool:
+    return outcome in ("DIRECT", "M1", "M2")
+
+
 def extract_fallback_multiplier(text: str) -> float | None:
     if not text:
         return None
@@ -174,7 +178,7 @@ def build_message_link(chat_id: int, username: str | None, message_id: int) -> s
     return f"https://t.me/c/{clean_id}/{message_id}"
 
 
-async def send_as_bot(target_chat_id: int, text: str, label: str = "loss alert"):
+async def send_as_bot(target_chat_id: int, text: str, label: str = "pattern alert"):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": target_chat_id,
@@ -267,13 +271,19 @@ async def handle_message(event):
         if mult is None:
             mult = extract_fallback_multiplier(message_text)
         band = bucket_trigger_multiplier(mult)
-        channel_history[chat_id].append((outcome, band))
+        history = channel_history[chat_id]
+        history.append((outcome, band))
 
-        # Only alert on LOSS
-        if outcome != "LOSS":
+        if outcome == "LOSS":
+            channel_loss_count[chat_id] += 1
+
+        # Need at least 3 results to check LOSS -> WIN -> LOSS
+        if len(history) < 3:
             return
 
-        channel_loss_count[chat_id] += 1
+        prev_2, prev_1, curr = history[-3][0], history[-2][0], history[-1][0]
+        if not (prev_2 == "LOSS" and is_win(prev_1) and curr == "LOSS"):
+            return
 
         dest_chat_id = CHANNEL_MAP.get(chat_id)
         profile_label = PROFILE_LABELS.get(chat_id, str(chat_id))
@@ -283,19 +293,22 @@ async def handle_message(event):
         mult_str = f"{mult:.2f}x" if mult is not None else "N/A"
 
         alert_text = (
-            f"🚨 LOSS DETECTED\n"
+            f"🚨 LOSS → WIN ({prev_1}) → LOSS DETECTED\n"
             f"📌 Channel: {chat_title} ({profile_label})\n"
             f"💰 Trigger: {mult_str} [{band}]\n"
             f"🔗 Source Link: {msg_link}"
         )
 
-        print(f"[{profile_label} | {chat_title}] LOSS ({mult_str})", flush=True)
+        print(
+            f"[{profile_label} | {chat_title}] Pattern LOSS -> {prev_1} -> LOSS ({mult_str})",
+            flush=True,
+        )
 
         tasks = []
         if REPORT_TARGET in ("dest_channel", "both") and dest_chat_id:
-            tasks.append(send_as_bot(dest_chat_id, alert_text, label="loss alert"))
+            tasks.append(send_as_bot(dest_chat_id, alert_text, label="pattern alert"))
         if REPORT_TARGET in ("alert_chat", "both"):
-            tasks.append(send_as_bot(ALERT_CHAT_ID, alert_text, label="loss alert"))
+            tasks.append(send_as_bot(ALERT_CHAT_ID, alert_text, label="pattern alert"))
 
         if tasks:
             await asyncio.gather(*tasks)
@@ -316,7 +329,7 @@ async def main():
     await preload_channel_histories()
     print(
         f"Userbot ready (sources={len(SOURCE_CHANNELS)}, target={REPORT_TARGET}, "
-        f"alert_chat={ALERT_CHAT_ID})...",
+        f"alert_chat={ALERT_CHAT_ID}, pattern=LOSS-WIN-LOSS)...",
         flush=True,
     )
     await client.run_until_disconnected()
